@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { unzipSync } from "fflate";
@@ -7,10 +8,10 @@ import {
   readPart,
   withHeader,
   coverSize,
-  enlarge,
+  fitCover,
   rgbLsb,
 } from "../src/png.ts";
-import { encode, decode, inspect } from "../src/container.ts";
+import { encode, decode, inspect, plan } from "../src/container.ts";
 import { prepare, restore, Reader, archive } from "../src/archive.ts";
 const password = "a local test passphrase";
 const v = await createVault("Local", password);
@@ -26,11 +27,15 @@ const entries = [
 async function pack(opts = {}, s = session) {
   const files = [];
   await encode(
-    { entries, covers: [], single: false, compress: false, ...opts },
+    { entries, compress: false, ...opts },
     s,
-    async (name, b) => files.push(new File([b], name)),
+    async (name, b) => {
+      assert.equal(b.type, "image/png");
+      files.push(new File([b], name));
+    },
     () => {},
   );
+  assert.equal(files.length, 1);
   return files;
 }
 async function open(files, s = session) {
@@ -132,21 +137,48 @@ test("SHA-256 check fails on changed original stream", async () => {
     /SHA-256/,
   );
 });
-test("capacity, reordered, duplicate, missing and mixed parts", async () => {
-  const covers = [
-    { w: 24, h: 24 },
-    { w: 48, h: 48 },
-  ];
-  await assert.rejects(pack({ covers, single: true }), /capacity/);
-  const a = await pack({ covers }),
-    b = await pack({ covers });
+test("legacy two-part set from ff8773e restores out of order and rejects missing and duplicate parts", async () => {
+  const fixture = JSON.parse(
+    await readFile(new URL("./legacy.json", import.meta.url), "utf8"),
+  );
+  const pair = await unlock(fixture.vault, fixture.pwd);
+  const a = fixture.parts.map(
+    (b, i) => new File([Buffer.from(b, "base64")], i + ".png"),
+  );
   assert.equal(a.length, 2);
-  await assert.rejects(open([a[0]]));
-  await assert.rejects(open([a[0], a[0]]));
-  await assert.rejects(open([a[0], b[1]]));
-  await open(a.reverse());
+  await assert.rejects(open([a[0]], pair), /Missing/);
+  await assert.rejects(open([a[0], a[0]], pair), /duplicate/);
+  await assert.rejects(open([a[0], files[0]], pair));
+  const restored = await open(a.reverse(), pair);
+  assert.equal(
+    new TextDecoder().decode(restored["legacy.txt"]),
+    "legacy multipart input",
+  );
 });
-test("large binary round trip across record and PNG boundaries", async () => {
+test("actual compressed size determines final cover size", async () => {
+  const entries = [entry("file", new Uint8Array(90000))];
+  const cover = { w: 32, h: 20 };
+  const prepared = await prepare(entries, true);
+  const expected = plan(prepared.total, cover);
+  const [file] = await pack({ entries, cover, compress: true });
+  const head = new DataView(await file.slice(0, 33).arrayBuffer());
+  assert.equal(head.getUint32(16), expected.cover.w);
+  assert.equal(head.getUint32(20), expected.cover.h);
+  assert.ok(expected.cover.w < plan(90000, cover).cover.w);
+});
+test("extended image data is validated before restoration", async () => {
+  const [file] = await pack({
+    entries: [entry("test.bin", new Uint8Array(16000))],
+    cover: { w: 16384, h: 1 },
+  });
+  const data = new Uint8Array(await file.arrayBuffer());
+  assert.equal(data[48], 1);
+  assert.equal((await open([file]))["test.bin"].length, 16000);
+  data[data.length - 19] ^= 1;
+  await assert.rejects(open([new File([data], "changed.png")]), /Corrupted/);
+  await assert.rejects(open([new File([data.slice(0, -1)], "cut.png")]));
+});
+test("large binary round trip through one PNG including extension chunks", async () => {
   const n = Number(process.env.MIB ?? 16) * 1024 ** 2 + 257;
   const data = new Uint8Array(n);
   for (let i = 0; i < n; i += 65536)
@@ -186,7 +218,17 @@ test("cover scaling and capacity checks", () => {
   assert.deepEqual(coverSize(1, 1), { w: 2, h: 2 });
   assert.throws(() => coverSize(70000, 70000));
   const small = { w: 16, h: 16 };
-  const bigger = enlarge(small, 2000);
+  const bigger = fitCover(small, 2000);
   assert.ok(rgbLsb.capacity(bigger) >= 2000);
-  assert.equal(enlarge(small, 7 * 1024 ** 2), undefined);
+  const existing = { w: 1024, h: 1024 };
+  assert.equal(fitCover(existing, 100), existing);
+  const layout = plan(Math.ceil(8.7 * 1024 ** 2), existing);
+  assert.ok(layout.cover.w > 4900 && layout.cover.w === layout.cover.h);
+  assert.equal(layout.extension, 0);
+  assert.ok(plan(512 * 1024 ** 2, existing).extension > 0);
+  assert.equal(
+    plan(512 * 1024 ** 2, existing).total,
+    plan(512 * 1024 ** 2, existing).pixelBytes +
+      plan(512 * 1024 ** 2, existing).extension,
+  );
 });

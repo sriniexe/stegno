@@ -8,7 +8,7 @@ import {
 } from "./keys.ts";
 import { prepare, type Entry } from "./archive.ts";
 import { inspect, plan } from "./container.ts";
-import { enlarge, inspectCover, type Cover } from "./png.ts";
+import { inspectCover, type Cover } from "./png.ts";
 import { download, dropped, walk, run, type Output } from "./files.ts";
 import {
   store,
@@ -39,11 +39,10 @@ let page: Page = "dashboard",
   keys: Vault[] = [],
   session: Session | undefined;
 let entries: Entry[] = [],
-  covers: Cover[] = [],
+  cover: Cover | undefined,
   parts: File[] = [],
   selected = "",
   required = "",
-  single = false,
   compress = false,
   direct = false;
 let controller: AbortController | undefined,
@@ -55,7 +54,7 @@ let controller: AbortController | undefined,
 let previewURL: string | undefined;
 function preview(output: Output) {
   previewURL = URL.createObjectURL(output.blob);
-  return `<img class="pngPreview" src="${previewURL}" alt="Preview of the first encoded PNG">`;
+  return `<img class="pngPreview" src="${previewURL}" alt="Preview of the encoded PNG">`;
 }
 const locked = () => !session || session.id !== selected;
 function notify(text: string) {
@@ -77,10 +76,10 @@ function error(e: unknown) {
 }
 function reset() {
   entries = [];
-  covers = [];
+  cover = undefined;
   parts = [];
   required = "";
-  single = false;
+
   compress = false;
   direct = false;
   result = "";
@@ -170,20 +169,18 @@ function checkBox(id: string, label: string, value: boolean) {
 }
 function converter() {
   const enc = page === "encode";
-  const canSave = enc
-    ? !!window.showDirectoryPicker
-    : !!window.showSaveFilePicker;
+  const canSave = !!window.showSaveFilePicker;
   const n = enc ? entries.length : parts.length;
   const options = keys.filter((v) => !required || v.id === required);
   if (result)
-    return `<div class="panel pad stack"><h2>${icon("CircleCheck", 22)} ${esc(result)}</h2><p>${outputs.length ? (enc ? "Keep every original PNG. Editing it or sending it as a compressed photo can prevent recovery." : "All file hashes verified. Save the ZIP before leaving or locking the vault.") : "Saved to the selected destination."}</p>
+    return `<div class="panel pad stack"><h2>${icon("CircleCheck", 22)} ${esc(result)}</h2><p>${outputs.length ? (enc ? "Keep the original PNG. Editing it or sending it as a compressed photo can prevent recovery." : "All file hashes verified. Save the ZIP before leaving or locking the vault.") : "Saved to the selected destination."}</p>
  ${enc && outputs.length ? preview(outputs[0]) : ""}
  ${outputs.map((o, i) => `<div class="event"><span class="name">${esc(o.name)}<p>${bytes(o.blob.size)}</p></span>${btn("save:" + i, enc ? "Download PNG" : "Download ZIP", "Download", "primary right")}</div>`).join("")}
  <div>${btn("go:" + page, "Start another", "Plus")}</div></div>`;
   return `<div class="workGrid"><div class="stack">
  <section class="panel">${head(enc ? "Source files" : "Encoded images")}
  <div class="pad">
- <div id="drop">${icon(enc ? "Files" : "Layers", 30)}<b>${enc ? "Drop files or folders here" : "Drop all encoded PNGs or legacy .stgv parts here"}</b>
+ <div id="drop">${icon(enc ? "Files" : "Layers", 30)}<b>${enc ? "Drop files or folders here" : "Drop your PNG or a complete legacy set here"}</b>
  <div class="row justify-center flex-wrap">${btn("files", enc ? "Choose files" : "Choose encoded images", "Files")}${enc ? btn("folder", "Choose folder", "FolderOpen") : ""}</div>
  <input hidden multiple type="file" id="files" ${enc ? "" : 'accept=".png,image/png,.stgv,application/octet-stream"'}><input hidden multiple type="file" id="folder" webkitdirectory>
  </div>
@@ -203,13 +200,13 @@ function converter() {
  </div></section>
  ${
    enc
-     ? `<section class="panel">${head("Cover images")}
- <div class="pad stack"><div id="coverDrop"><div class="row flex-wrap">${btn("images", "Choose images", "Image")}<input type="file" multiple hidden id="images" accept="image/*">
- <span>or drop covers here</span></div>
+     ? `<section class="panel">${head("Cover image")}
+ <div class="pad stack"><div id="coverDrop"><div class="row flex-wrap">${btn("images", "Choose image", "Image")}<input type="file" hidden id="images" accept="image/*">
+ <span>or drop one image here</span></div>
  <p>PNG, JPEG, WebP, GIF, SVG and other images your browser can open. Animated images use one frame.</p></div><div>
- ${covers.length ? btn("generate", "Use generated covers", undefined, "textBtn") : ""}</div>
- <p>${covers.length ? esc(covers.map((c) => c.file!.name + " (" + c.w + " × " + c.h + (c.resized ? ", resized)" : ")")).join(", ")) + " · Output is always PNG." : "Leave this empty to generate PNGs automatically. Custom covers are used in selection order."}</p>
- <label>Output mode<select id="mode"><option value="multi">Split automatically by capacity</option><option value="single" ${single ? "selected" : ""}>One PNG image</option></select></label>
+ ${cover ? btn("generate", "Use generated cover", undefined, "textBtn") : ""}</div>
+ <p>${cover ? esc(cover.file!.name) + " · " + cover.w + " × " + cover.h + (cover.resized ? " (resized)" : "") : "Leave empty to generate a cover."}</p>
+ <div><b>One PNG · Automatic sizing</b><p>The cover grows to fit your files and keeps its proportions.</p></div>
  ${checkBox("compress", "Compress eligible files when smaller", compress)}
  </div></section>`
      : ""
@@ -225,49 +222,33 @@ function converter() {
      : `<p>${required ? "Import the matching key backup to continue." : "Create a vault or import your backup."}</p>${enc ? btn("new", "New vault", "Plus") : ""}${btn("import", "Import backup", "Import")}`
  }
  <input hidden type="file" id="recovery" accept=".stgvkey,application/json">
- <hr><div id="estimate">${n ? "Reading selection…" : enc ? "Select source files to check capacity." : "Select the entire set to identify its vault."}</div>
- ${canSave ? checkBox("direct", enc ? "Save directly into a new folder" : "Stream ZIP to disk", direct) : ""}
+ <hr><div id="estimate">${n ? "Reading selection…" : enc ? "Select files to see the output dimensions." : "Select the PNG to identify its vault."}</div>
+ ${canSave ? checkBox("direct", enc ? "Save PNG directly to disk" : "Stream ZIP to disk", direct) : ""}
  <button id="convert" data-action="convert" class="btn primary" disabled>${icon(enc ? "FileLock2" : "FileKey2")} ${enc ? "Encrypt & encode" : "Verify & restore"}</button>
- <p>${enc ? "X25519 · AES-256-GCM. Keep every part." : "Restore only trusted files. SHA-256 is checked before final export."}</p></div></div></div>`;
+ <p>${enc ? "X25519 · AES-256-GCM. Keep the original PNG." : "Restore only trusted files. SHA-256 is checked before final export."}</p></div></div></div>`;
 }
 async function estimate(token: number) {
   if (!$("#estimate") || !$("#convert")) return;
-  let status = "",
-    fits = true;
+  let status = "";
   try {
     if (page === "encode" && entries.length) {
       const { original, total } = await prepare(entries);
-      const p = plan(total, covers, single);
-      fits = p.fits || compress;
-      status = `<p>Source · ${bytes(original)}</p><p>Encrypted · ${bytes(p.total)}${compress ? " before compression" : ""}</p><p>Cover capacity · ${bytes(p.space)}</p><b>${p.fits ? p.parts.length + (p.parts.length === 1 ? " PNG" : " PNGs") + (compress ? " estimated" : "") : compress ? "Capacity checked after compression" : "Insufficient capacity"}</b>`;
-      if (!p.fits) {
-        const bigger = covers.length === 1 && enlarge(covers[0], p.total);
-        status += bigger
-          ? btn(
-              "enlarge",
-              "Resize cover to " + bigger.w + " × " + bigger.h,
-              "Image",
-            )
-          : "<p>Choose a larger image, select more covers with automatic splitting, or use generated covers.</p>";
-      }
-      if (
-        !direct &&
-        !compress &&
-        p.parts.reduce(
-          (v, x) => v + x.cover.w * x.cover.h * (x.cover.file ? 4 : 3),
-          0,
-        ) >
-          500 * 1024 ** 2
-      ) {
-        fits = false;
-        status += " · Use direct saving or a smaller input.";
-      }
+      const p = plan(total, cover);
+      const { w, h } = p.cover;
+      status = `<p>Source · ${bytes(original)}</p><p>Encrypted · ${bytes(p.total)}${compress ? " before compression" : ""}</p>
+ <b>1 PNG · ${w} × ${h} px${compress ? " estimated" : ""}</b>
+ ${cover && (cover.w !== w || cover.h !== h) ? "<p>Cover enlarges automatically.</p>" : ""}
+ ${compress ? "<p>Final dimensions use the compressed size.</p>" : ""}
+ ${p.extension ? "<p>To limit image dimensions, extra encrypted data stays inside this PNG in private data chunks.</p>" : ""}`;
     } else if (page === "decode" && parts.length) {
-      status = "Set complete · " + parts.length + " part(s)";
+      status =
+        "Set complete · " +
+        parts.length +
+        (parts.length === 1 ? " file" : " files");
     } else return;
     if (token !== revision) return;
     $("#estimate").innerHTML = status;
-    $<HTMLButtonElement>("#convert").disabled = !fits || locked();
+    $<HTMLButtonElement>("#convert").disabled = locked();
   } catch (e) {
     if (token === revision)
       $("#estimate").textContent =
@@ -392,7 +373,7 @@ async function convert() {
   controller = new AbortController();
   const signal = controller.signal;
   modal(
-    enc ? "Creating PNG images" : "Restoring files",
+    enc ? "Creating PNG image" : "Restoring files",
     `<div class="pad stack"><b id="stage">Preparing local files…</b><progress id="progress"></progress>${btn("cancel", "Cancel", "X")}</div>`,
   );
   try {
@@ -400,7 +381,7 @@ async function convert() {
       ? {
           op: "encode" as const,
           session,
-          options: { entries, covers, single, compress },
+          options: { entries, cover, compress },
         }
       : { op: "decode" as const, session, files: parts };
     const done = await run(job, direct, signal, (label, n, total) => {
@@ -414,8 +395,7 @@ async function convert() {
     signal.throwIfAborted();
     outputs = done.outputs;
     result = enc
-      ? done.count +
-        (done.count === 1 ? " PNG image created" : " PNG images created")
+      ? "1 PNG image created · " + done.dimensions
       : done.count + " entries verified";
     try {
       record({
@@ -429,7 +409,7 @@ async function convert() {
     }
     entries = [];
     parts = [];
-    covers = [];
+    cover = undefined;
     touch();
   } finally {
     controller = undefined;
@@ -502,17 +482,8 @@ async function action(value: string) {
         entries.push(...add);
       }
       break;
-    case "enlarge": {
-      const current = revision;
-      const { total } = await prepare(entries);
-      if (current !== revision || covers.length !== 1) return;
-      const bigger = enlarge(covers[0], plan(total, covers, single).total);
-      check(bigger, "Choose more covers or a larger image.");
-      covers = [bigger];
-      break;
-    }
     case "generate":
-      covers = [];
+      cover = undefined;
       break;
     case "reset":
       entries = [];
@@ -565,17 +536,12 @@ async function receive(files: File[], id: string) {
     return;
   }
   if (id === "images") {
-    check(files.length <= 512, "Choose up to 512 cover images.");
-    const next: Cover[] = [];
+    check(files.length === 1, "Choose just one cover image.");
     $<HTMLButtonElement>("#convert").disabled = true;
     try {
-      for (const file of files) {
-        if (token !== revision) return;
-        $("#estimate").textContent =
-          "Reading cover " + (next.length + 1) + " of " + files.length + "…";
-        next.push(await inspectCover(file));
-      }
-      if (token === revision) covers = next;
+      $("#estimate").textContent = "Reading cover…";
+      const next = await inspectCover(files[0]);
+      if (token === revision) cover = next;
     } finally {
       if (token === revision) render();
     }
@@ -603,9 +569,6 @@ root.addEventListener("change", (e) => {
     switch (el.id) {
       case "vault":
         selected = el.value;
-        break;
-      case "mode":
-        single = el.value === "single";
         break;
       case "compress":
         compress = el.checked;

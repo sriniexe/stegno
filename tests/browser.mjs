@@ -147,8 +147,8 @@ try {
           await w.close();
           window.showDirectoryPicker = async (opts) =>
             opts.mode === "read" ? input : root;
-          window.showSaveFilePicker = () =>
-            root.getFileHandle("result.zip", { create: true });
+          window.showSaveFilePicker = ({ suggestedName }) =>
+            root.getFileHandle(suggestedName, { create: true });
         });
         await click("go:encode");
         await click("folder");
@@ -159,14 +159,10 @@ try {
         await p.getByText("Saved to the selected destination.").waitFor();
         const arr = await p.evaluate(async () => {
           const root = await navigator.storage.getDirectory();
-          for await (const [name, folder] of root.entries()) {
-            if (name.startsWith("StegoVault-")) {
-              for await (const part of folder.values())
-                return Array.from(
-                  new Uint8Array(await (await part.getFile()).arrayBuffer()),
-                );
-            }
-          }
+          const img = await (
+            await root.getFileHandle("StegoVault.png")
+          ).getFile();
+          return Array.from(new Uint8Array(await img.arrayBuffer()));
         });
         const input = {
           name: "renamed.bin",
@@ -181,7 +177,7 @@ try {
         await p.getByText("Saved to the selected destination.").waitFor();
         const result = await p.evaluate(async () => {
           const root = await navigator.storage.getDirectory();
-          const f = await (await root.getFileHandle("result.zip")).getFile();
+          const f = await (await root.getFileHandle("restored.zip")).getFile();
           return Array.from(new Uint8Array(await f.arrayBuffer()));
         });
         const unzip = unzipSync(Uint8Array.from(result));
@@ -211,8 +207,7 @@ try {
         await p.getByText("Not enough storage", { exact: false }).waitFor();
       }
 
-      // Each synthetic 32x20 cover holds 240 bytes. Force every format to
-      // carry ciphertext and check the entire set in reverse order.
+      // All small covers must enlarge without manual resizing or splitting.
       const covers = Object.entries(
         JSON.parse(
           await readFile(new URL("./covers.json", import.meta.url), "utf8"),
@@ -228,50 +223,48 @@ try {
               ? "jpeg"
               : name.split(".")[1]),
       }));
-      await click("go:encode");
-      const payload = Buffer.alloc(240 * (covers.length - 1), 42);
-      await upload("files", {
-        name: "mixed.bin",
-        mimeType: "application/octet-stream",
-        buffer: payload,
-      });
-      await upload("images", covers);
-      await p.getByText("Output is always PNG.", { exact: false }).waitFor();
-      await click("convert");
-      await p.locator(".pngPreview").waitFor();
-      const rgba = await p.locator(".pngPreview").evaluate(async (img) => {
-        await img.decode();
-        const canvas = document.createElement("canvas");
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0);
-        return [...ctx.getImageData(0, 0, 1, 1).data];
-      });
-      assert.ok(Math.abs(rgba[3] - 128) <= 1);
-      const all = [];
-      for (let i = 0; i < covers.length; i++) {
-        const file = await download('[data-action="save:' + i + '"]');
+      for (const coverFile of covers) {
+        await click("go:encode");
+        assert.equal(await p.locator("#mode").count(), 0);
+        assert.equal(await p.locator("#images").getAttribute("multiple"), null);
+        const payload = Buffer.alloc(2000, 42);
+        await upload("files", {
+          name: "mixed.bin",
+          mimeType: "application/octet-stream",
+          buffer: payload,
+        });
+        await upload("images", coverFile);
+        await p.getByText("Cover enlarges automatically.").waitFor();
+        await click("convert");
+        const [w, h, alpha] = await p
+          .locator(".pngPreview")
+          .evaluate(async (img) => {
+            await img.decode();
+            const canvas = document.createElement("canvas");
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0);
+            return [
+              img.naturalWidth,
+              img.naturalHeight,
+              ctx.getImageData(0, 0, 1, 1).data[3],
+            ];
+          });
+        assert.ok(w > 32 && h > 20 && Math.abs(w / h - 1.6) < 0.05);
+        if (coverFile.name === "alpha.png")
+          assert.ok(Math.abs(alpha - 128) <= 1);
+        assert.equal(await p.locator('[data-action^="save:"]').count(), 1);
+        const file = await download('[data-action="save:0"]');
         assert.match(file.name, /\.png$/);
-        all.push(file);
+        await click("go:decode");
+        await upload("files", file);
+        await p.getByText("Set complete", { exact: false }).waitFor();
+        await click("convert");
+        const restored = await download('[data-action="save:0"]');
+        assert.deepEqual(
+          Buffer.from(unzipSync(restored.buffer)["mixed.bin"]),
+          payload,
+        );
       }
-      await click("go:decode");
-      await upload("files", all.reverse());
-      await p.getByText("Set complete", { exact: false }).waitFor();
-      await click("convert");
-      const restored = await download('[data-action="save:0"]');
-      assert.deepEqual(
-        Buffer.from(unzipSync(restored.buffer)["mixed.bin"]),
-        payload,
-      );
-      await click("go:encode");
-      await upload("files", {
-        name: "mixed.bin",
-        mimeType: "application/octet-stream",
-        buffer: payload,
-      });
-      await upload("images", covers[0]);
-      await click("enlarge");
-      await click("convert");
-      await p.locator(".pngPreview").waitFor();
       assert.deepEqual(errors, []);
       const allowed = [
         "/",

@@ -16,7 +16,11 @@ import {
   read,
   MAX_IMAGE,
   HEADER,
-  withHeader,
+  fitCover,
+  chunk,
+  PNG_START,
+  EXT_BLOCK,
+  extensionData,
   readPart,
   type Cover,
 } from "./png.ts";
@@ -36,35 +40,11 @@ const info = utf("StegoVault v1 content key");
 
 const MAX_PARTS = 512;
 const encryptedSize = (n: number) => n + 16 * Math.ceil(n / BLOCK);
-function generated(n: number): Cover {
-  const w = Math.max(64, Math.ceil(Math.sqrt((n * 8) / 3)));
-  return { w, h: Math.max(64, Math.ceil((n * 8) / 3 / w)) };
-}
-export function plan(size: number, covers: Cover[], single: boolean) {
+export function plan(size: number, input?: Cover) {
   const total = encryptedSize(size);
-  const parts: { cover: Cover; n: number; offset: number }[] = [];
-  let offset = 0,
-    space = 0;
-  const available = covers.length
-    ? covers
-    : single
-      ? [generated(Math.min(total, 6 * 1024 ** 2))]
-      : Array.from({ length: Math.ceil(total / 1572864) }, (_, i) =>
-          generated(Math.min(1572864, total - i * 1572864)),
-        );
-  for (const cover of available) {
-    if (offset === total || (single && parts.length)) break;
-    const cap = codec.capacity(cover);
-    const n = Math.min(total - offset, cap);
-    check(
-      n > 0 && parts.length < MAX_PARTS,
-      "Cover or part count out of range",
-    );
-    parts.push({ cover, n, offset });
-    offset += n;
-    space += cap;
-  }
-  return { total, space, parts, fits: offset === total };
+  const cover = fitCover(input ?? { w: 64, h: 64 }, total);
+  const pixelBytes = Math.min(total, codec.capacity(cover));
+  return { total, cover, pixelBytes, extension: total - pixelBytes };
 }
 function parameters(
   base: Bytes,
@@ -100,14 +80,13 @@ async function contentKey(raw: Bytes) {
 }
 export type EncodeOptions = {
   entries: Entry[];
-  covers: Cover[];
-  single: boolean;
+  cover?: Cover;
   compress: boolean;
 };
 export async function encode(
   options: EncodeOptions,
   session: Session,
-  save: (name: string, part: Bytes) => Promise<void>,
+  save: (name: string, image: Blob) => Promise<void>,
   progress: Progress,
 ) {
   const { items, total, original } = await prepare(
@@ -115,18 +94,12 @@ export async function encode(
     options.compress,
     progress,
   );
-  const layout = plan(total, options.covers, options.single);
-  check(
-    layout.fits,
-    "Insufficient capacity. Add larger covers or enable automatic splitting.",
-  );
-  const { parts } = layout;
+  const layout = plan(total, options.cover);
   const set = random(16);
   const base = join(prefix, hexToBytes(session.id), set, random(8));
-  const headers = parts.map(({ offset, n }, i) =>
-    parameters(base, i, parts.length, total, offset, n),
-  );
-  const aad = binding(headers);
+  if (layout.extension) base[7] = 1;
+  const metadata = parameters(base, 0, 1, total, 0, layout.total);
+  const aad = binding([metadata]);
   const raw = random(32);
   const { enc, ct } = await suite.seal(
     { recipientPublicKey: session.pair.publicKey, info },
@@ -149,24 +122,74 @@ export async function encode(
     }
   }
   const ciphertext = new Reader(seal(), layout.total);
-  for (const [i, { cover, n, offset }] of parts.entries()) {
-    progress("Encrypting", offset, layout.total);
-    const payload = await ciphertext.take(n);
+  const { cover, pixelBytes } = layout;
+  progress("Encrypting", 0, layout.total);
+  const payload = await ciphertext.take(pixelBytes);
+  const png = await codec.embed(cover, payload, (f) =>
     progress(
-      "Embedding PNG " + (i + 1) + " of " + parts.length,
-      offset,
+      "Embedding " + cover.w + " × " + cover.h + " PNG",
+      Math.floor(pixelBytes * f),
       layout.total,
+    ),
+  );
+  // Preserve the normal PNG signature and IEND. Hash every byte except the
+  // stGV chunk itself, including all encrypted extension chunks and CRCs.
+  const header = join(metadata, wrap);
+  const body = png.subarray(PNG_START, -12),
+    end = png.subarray(-12);
+  const hash = sha256.create().update(header).update(png.subarray(0, -12));
+  const extras: Blob[] = [];
+  while (ciphertext.left) {
+    const block = chunk(
+      "stGD",
+      await ciphertext.take(Math.min(EXT_BLOCK, ciphertext.left)),
     );
-    const png = await codec.embed(cover, payload);
-    const header = join(headers[i], wrap);
-    const digest = sha256.create().update(header).update(png).digest();
-    await save(
-      hex(set) + "-" + String(i + 1).padStart(3, "0") + ".png",
-      withHeader(png, join(header, digest)),
-    );
-    progress("Encoded", offset + n, layout.total);
+    hash.update(block);
+    extras.push(new Blob([block]));
+    progress("Extending PNG", layout.total - ciphertext.left, layout.total);
   }
-  return { count: parts.length, total: original };
+  const envelope = chunk("stGV", join(header, hash.update(end).digest()));
+  const output = new Blob(
+    [png.subarray(0, PNG_START), envelope, body, ...extras, end],
+    { type: "image/png" },
+  );
+  await save(hex(set) + ".png", output);
+  return {
+    count: 1,
+    total: original,
+    dimensions: cover.w + " × " + cover.h + " px",
+  };
+}
+
+// For large images, identify the end of IDAT without buffering the
+// extension. The IHDR size determines exactly how many bytes fit in RGB.
+async function* extractExtended(body: Blob, n: number) {
+  const head = new Uint8Array(await body.slice(0, 41).arrayBuffer());
+  const pixelBytes = Math.floor((read(head, 16) * read(head, 20) * 3) / 8);
+  const start = 45 + read(head, 33);
+  let remaining = n - pixelBytes;
+  check(
+    remaining > 0 &&
+      start + 12 <= MAX_IMAGE &&
+      start + 12 + remaining + 12 * Math.ceil(remaining / EXT_BLOCK) ===
+        body.size,
+    "Invalid extended PNG size.",
+  );
+  const bare = new Blob([body.slice(0, start), body.slice(-12)]);
+  yield await codec.extract(
+    new Uint8Array(await bare.arrayBuffer()),
+    pixelBytes,
+  );
+  let offset = start;
+  while (remaining) {
+    const size = Math.min(remaining, EXT_BLOCK);
+    const block = new Uint8Array(
+      await body.slice(offset, offset + size + 12).arrayBuffer(),
+    );
+    yield extensionData(block, size);
+    remaining -= size;
+    offset += size + 12;
+  }
 }
 export async function inspect(files: File[]) {
   check(
@@ -176,14 +199,16 @@ export async function inspect(files: File[]) {
   const parts = await Promise.all(
     files.map(async (file) => {
       check(
-        file.size > HEADER + 57 && file.size <= MAX_IMAGE + HEADER + 12,
+        file.size > HEADER + 57 && file.size <= 768 * 1024 ** 2,
         "Invalid part size",
       );
       const { h, png } = await readPart(file);
       check(
-        prefix.every((v, i) => v === h[i]),
+        prefix.subarray(0, 7).every((v, i) => v === h[i]) &&
+          (h[7] === 0 || (h[7] === 1 && files.length === 1)),
         "Unsupported container, codec or version.",
       );
+      if (!h[7]) check(png.size <= MAX_IMAGE);
       return { png, h, index: read(h, 48), n: read(h, 64) };
     }),
   );
@@ -203,7 +228,9 @@ export async function inspect(files: File[]) {
         read(h, 56) === size,
       "Mixed container sets.",
     );
-    check(n > 0 && n <= 6 * 1024 ** 2 && read(h, 60) === offset);
+    check(
+      n > 0 && (h[7] === 1 || n <= 12 * 1024 ** 2) && read(h, 60) === offset,
+    );
     offset += n;
   }
   check(offset === encryptedSize(size));
@@ -231,17 +258,24 @@ export async function decode(
         read(h, 60),
         encryptedSize(size),
       );
-      const png = new Uint8Array(await body.arrayBuffer());
-      const digest = sha256
-        .create()
-        .update(h.subarray(0, 148))
-        .update(png)
-        .digest();
+      const hash = sha256.create().update(h.subarray(0, 148));
+      const reader = body.stream().getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          hash.update(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
       check(
-        hex(digest) === hex(h.subarray(148)),
+        hex(hash.digest()) === hex(h.subarray(148)),
         "Corrupted part " + (index + 1),
       );
-      yield await codec.extract(png, n);
+      if (h[7] === 1) yield* extractExtended(body, n);
+      else
+        yield await codec.extract(new Uint8Array(await body.arrayBuffer()), n);
     }
   }
   const cipher = new Reader(extract(), encryptedSize(size));

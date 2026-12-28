@@ -6,18 +6,21 @@ export type Job =
   | { session: Session; op: "decode"; files: File[] };
 export type Message =
   | { type: "progress"; label: string; done: number; total: number }
-  | { type: "chunk"; name: string; data: Bytes }
+  | { type: "chunk"; name: string; data: Bytes | Blob }
   | { type: "error"; msg: string }
-  | { type: "done"; count: number; total: number };
+  | { type: "done"; count: number; total: number; dimensions?: string };
 const send = (message: Message, transfer: Transferable[] = []) =>
   self.postMessage(message, { transfer });
 const progress: Progress = (label, done, total) =>
   send({ type: "progress", label, done, total });
 let ack: (() => void) | undefined;
-function output(name: string, data: Bytes) {
+function output(name: string, data: Bytes | Blob) {
   return new Promise<void>((resolve) => {
     ack = resolve;
-    send({ type: "chunk", name, data }, [data.buffer]);
+    send(
+      { type: "chunk", name, data },
+      data instanceof Blob ? [] : [data.buffer],
+    );
   });
 }
 self.onmessage = async ({ data }: MessageEvent<Job | "ack">) => {

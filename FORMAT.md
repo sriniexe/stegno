@@ -4,14 +4,14 @@ File extensions are hints only. Integers in the container and archive framing ar
 
 ## PNG part layout
 
-Every new part is a standard PNG with its normal eight-byte signature. The private ancillary chunk `stGV` follows IHDR at byte 33. Its length is 180, followed by its four-byte type, the header below, and a four-byte PNG CRC over type and header. All payload ciphertext remains embedded in the color channels. Removing this chunk loses the key envelope. Save the original file without processing it through a photo editor or messaging compressor.
+Each conversion produces one standard PNG with its normal eight-byte signature. The private ancillary chunk `stGV` follows IHDR at byte 33. Its length is 180, followed by its four-byte type, the header below, and a four-byte PNG CRC over type and header. Ciphertext starts in the color channels and may continue in private chunks as described below. Removing this chunk loses the key envelope. Save the original file without processing it through a photo editor or messaging compressor.
 
 Header offsets below are relative to the start of chunk data (file byte 41). For legacy `.stgv` parts the same header starts at file byte zero and the bare PNG follows it at byte 180. The reader recognizes both layouts from their bytes.
 
 | Bytes | Meaning |
 |---|---|
 | 0–4 | ASCII STGV |
-| 4–8 | Version 1, codec 1, suite 1, flags 0 (one byte each) |
+| 4–8 | Version 1, codec 1, suite 1, flags 0 or 1 (one byte each) |
 | 8–24 | First 16 bytes of SHA-256 of the raw X25519 recipient public key |
 | 24–40 | Random set ID |
 | 40–48 | Random AES-GCM nonce prefix |
@@ -24,7 +24,7 @@ Header offsets below are relative to the start of chunk data (file byte 41). For
 | 100–148 | HPKE ciphertext for the 32-byte content key, including 16-byte tag |
 | 148–180 | SHA-256 of header bytes 0–148 followed by the bare PNG, excluding the entire stGV chunk |
 
-Sort by index. Require one complete contiguous set, no gaps or duplicates and identical shared fields. Compute the binding value B as SHA-256 over bytes 0–68 of every part in index order, concatenated. The outer checksum detects damage. It does not authenticate cover aesthetics. A third party could replace unrelated pixels and recompute the checksum. Only successfully authenticated content may be restored.
+New encodes use index 0, count 1, offset 0 and the full encrypted length. For legacy sets, sort by index. Require one complete contiguous set, no gaps or duplicates and identical shared fields. Compute the binding value B as SHA-256 over bytes 0–68 of every part in index order, concatenated. The outer checksum detects damage. It does not authenticate cover aesthetics. A third party could replace unrelated pixels and recompute the checksum. Only successfully authenticated content may be restored.
 
 ## Suite 1
 
@@ -34,7 +34,15 @@ Seal the archive in successive 262,144-byte plaintext records. Only the final re
 
 ## Codec 1
 
-Write one ciphertext bit in each successive R, G and B low bit, scanning left to right, top to bottom, high bit of each payload byte first. Capacity is floor(3 × width × height / 8). Exclude PNG filter bytes and the alpha channel. The encoder renders one frame locally, preserves transparency, discards source image metadata and emits an 8-bit noninterlaced truecolor PNG. Generated covers use RGB and custom images use RGBA. After removing stGV, only IHDR, a single IDAT using filter 0 per row, and IEND remain. Decode the bytes directly without rendering. Validate chunk lengths, CRCs and exact inflated size. Editing, optimizing or recompressing even a visually identical image may break this profile.
+Write one ciphertext bit in each successive R, G and B low bit, scanning left to right, top to bottom, high bit of each payload byte first. Capacity is floor(3 × width × height / 8). Exclude PNG filter bytes and the alpha channel. The encoder renders one frame locally, preserves transparency, discards source image metadata and emits an 8-bit noninterlaced truecolor PNG. Generated covers use RGB and custom images use RGBA. After removing private chunks, only IHDR, a single IDAT using filter 0 per row, and IEND remain. Decode the bytes directly without rendering. Validate chunk lengths, CRCs and exact inflated size. Editing, optimizing or recompressing even a visually identical image may break this profile.
+
+## Automatic sizing and extensions
+
+Use the encrypted byte count, including all record tags. Start with a normalized custom cover or a generated 64 × 64 square. Keep it if sufficient. Otherwise scale both dimensions by the square root of required pixels divided by current pixels, rounding each dimension up. Enforce 33,554,432 total pixels and 16,384 pixels per side, reducing the scale and rounding down where necessary.
+
+* Flag 0 stores all ciphertext in RGB. Legacy multipart sets also use this flag.
+* Flag 1 requires a single image. Fill the whole RGB capacity in bytes. Store the remaining ciphertext in consecutive private `stGD` chunks immediately after IDAT and before IEND. Each chunk contains 1,048,576 bytes except the last, which contains exactly the remaining 1–1,048,576 bytes. The extension can start in the middle of an encrypted record.
+* Reject all other flags. Check the total length, chunk types, lengths and PNG CRCs. The outer checksum includes the entire extension. The authenticated header binds the flag and stream length. Feed the concatenated bytes through the unchanged AES-GCM record and file verification steps.
 
 ## Archive stream
 

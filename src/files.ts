@@ -84,129 +84,100 @@ export function run(
   signal: AbortSignal,
   progress: (label: string, done: number, total: number) => void,
 ) {
-  return new Promise<{ count: number; total: number; outputs: Output[] }>(
-    (resolve, reject) => {
-      let running = true,
-        worker: Worker | undefined,
-        writer: FileSystemWritableFileStream | undefined,
-        dir: FileSystemDirectoryHandle | undefined;
-      const outputs: Output[] = [],
-        chunks: Blob[] = [];
-      let buffered = 0;
-      let parent: FileSystemDirectoryHandle | undefined;
-      const created = new Map<string, FileSystemFileHandle>();
-      async function cleanup() {
-        if (!dir || !parent) return;
-        for (const [name, handle] of created) {
-          try {
-            const current = await dir.getFileHandle(name);
-            if (await current.isSameEntry(handle)) await dir.removeEntry(name);
-          } catch {}
-        }
-        // Never recursively remove a user directory, even following a failed export.
-        try {
-          const current = await parent.getDirectoryHandle(dir.name);
-          if (await current.isSameEntry(dir))
-            await parent.removeEntry(dir.name);
-        } catch {}
+  return new Promise<{
+    count: number;
+    total: number;
+    outputs: Output[];
+    dimensions?: string;
+  }>((resolve, reject) => {
+    let running = true,
+      worker: Worker | undefined,
+      writer: FileSystemWritableFileStream | undefined;
+    const outputs: Output[] = [],
+      chunks: Blob[] = [];
+    let buffered = 0;
+    const stop = async (e: unknown) => {
+      if (!running) return;
+      running = false;
+      worker?.terminate();
+      try {
+        await writer?.abort();
+      } catch {}
+
+      chunks.length = 0;
+      outputs.length = 0;
+      reject(e);
+    };
+    signal.addEventListener(
+      "abort",
+      () => void stop(new Error("Conversion cancelled.")),
+      { once: true },
+    );
+    async function start() {
+      if (stream) {
+        const handle = await window.showSaveFilePicker!({
+          suggestedName:
+            job.op === "encode" ? "StegoVault.png" : "restored.zip",
+        });
+        signal.throwIfAborted();
+        writer = await handle.createWritable();
       }
-      const stop = async (e: unknown) => {
-        if (!running) return;
-        running = false;
-        worker?.terminate();
-        try {
-          await writer?.abort();
-        } catch {}
-        await cleanup();
-        chunks.length = 0;
-        outputs.length = 0;
-        reject(e);
-      };
-      signal.addEventListener(
-        "abort",
-        () => void stop(new Error("Conversion cancelled.")),
-        { once: true },
-      );
-      async function start() {
-        if (stream && job.op === "encode") {
-          parent = await window.showDirectoryPicker!({ mode: "readwrite" });
-          signal.throwIfAborted();
-          dir = await parent.getDirectoryHandle(
-            "StegoVault-" + crypto.randomUUID(),
-            { create: true },
+      if (!running) {
+        await writer?.abort();
+
+        return;
+      }
+      worker = new Worker("/worker.js", { type: "module" });
+      worker.onerror = () =>
+        void stop(new Error("Conversion worker failed. Try smaller inputs."));
+      worker.onmessageerror = () =>
+        void stop(new Error("Browser cannot transfer the local key."));
+      worker.onmessage = ({ data }: MessageEvent<Message>) =>
+        void receive(data).catch(stop);
+      worker.postMessage(job);
+    }
+    async function receive(m: Message) {
+      if (!running) return;
+      if (m.type === "error") throw Error(m.msg);
+      if (m.type === "progress") return progress(m.label, m.done, m.total);
+      if (m.type === "chunk") {
+        if (writer) await writer.write(m.data);
+        else if (job.op === "encode") {
+          check(
+            m.data instanceof Blob &&
+              m.data.type === "image/png" &&
+              !outputs.length,
+            "Invalid PNG output.",
           );
-        } else if (stream) {
-          const handle = await window.showSaveFilePicker!({
-            suggestedName: "restored.zip",
-          });
-          signal.throwIfAborted();
-          writer = await handle.createWritable();
+          outputs.push({ name: m.name, blob: m.data });
+        } else {
+          check(m.data instanceof Uint8Array);
+          buffered += m.data.length;
+          check(
+            buffered <= 600 * 1024 ** 2,
+            "Download buffer full. Use direct saving or smaller files.",
+          );
+          chunks.push(new Blob([m.data]));
         }
-        if (!running) {
-          await writer?.abort();
-          await cleanup();
-          return;
-        }
-        worker = new Worker("/worker.js", { type: "module" });
-        worker.onerror = () =>
-          void stop(new Error("Conversion worker failed. Try smaller inputs."));
-        worker.onmessageerror = () =>
-          void stop(new Error("Browser cannot transfer the local key."));
-        worker.onmessage = ({ data }: MessageEvent<Message>) =>
-          void receive(data).catch(stop);
-        worker.postMessage(job);
+        worker?.postMessage("ack");
+        return;
       }
-      async function receive(m: Message) {
-        if (!running) return;
-        if (m.type === "error") throw Error(m.msg);
-        if (m.type === "progress") return progress(m.label, m.done, m.total);
-        if (m.type === "chunk") {
-          if (dir) {
-            const h = await dir.getFileHandle(m.name, { create: true });
-            created.set(m.name, h);
-            if (!running) {
-              await cleanup();
-              return;
-            }
-            signal.throwIfAborted();
-            writer = await h.createWritable();
-            if (!running) {
-              await writer.abort();
-              await cleanup();
-              return;
-            }
-            await writer.write(m.data);
-            await writer.close();
-            writer = undefined;
-          } else if (writer) await writer.write(m.data);
-          else {
-            buffered += m.data.length;
-            check(
-              buffered <= 512 * 1024 ** 2,
-              "Download buffer full. Use direct saving or smaller files.",
-            );
-            const blob = new Blob([m.data], {
-              type:
-                job.op === "encode" ? "image/png" : "application/octet-stream",
-            });
-            if (job.op === "encode") outputs.push({ name: m.name, blob });
-            else chunks.push(blob);
-          }
-          worker?.postMessage("ack");
-          return;
-        }
-        if (writer) await writer.close();
-        if (!running) return;
-        if (chunks.length)
-          outputs.push({
-            name: "restored.zip",
-            blob: new Blob(chunks, { type: "application/zip" }),
-          });
-        running = false;
-        worker?.terminate();
-        resolve({ count: m.count, total: m.total, outputs });
-      }
-      void start().catch(stop);
-    },
-  );
+      if (writer) await writer.close();
+      if (!running) return;
+      if (chunks.length)
+        outputs.push({
+          name: "restored.zip",
+          blob: new Blob(chunks, { type: "application/zip" }),
+        });
+      running = false;
+      worker?.terminate();
+      resolve({
+        count: m.count,
+        total: m.total,
+        dimensions: m.dimensions,
+        outputs,
+      });
+    }
+    void start().catch(stop);
+  });
 }

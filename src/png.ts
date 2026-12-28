@@ -1,8 +1,8 @@
-import { zlibSync } from "fflate";
+import { Zlib } from "fflate";
 import { check, join, utf, type Bytes } from "./keys.ts";
 const signature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
-export const MAX_IMAGE = 68 * 1024 ** 2;
-export const MAX_PIXELS = 4096 ** 2;
+export const MAX_IMAGE = 132 * 1024 ** 2;
+export const MAX_PIXELS = 32 * 1024 ** 2;
 export type Cover = { w: number; h: number; file?: File; resized?: boolean };
 export function u32(n: number) {
   const b = new Uint8Array(4);
@@ -21,7 +21,7 @@ function crc(b: Bytes) {
   for (let i = 0; i < b.length; i++) c = (c >>> 8) ^ crcTable[(c ^ b[i]) & 255];
   return (c ^ 0xffffffff) >>> 0;
 }
-function chunk(name: string, data: Bytes) {
+export function chunk(name: string, data: Bytes) {
   const b = join(utf(name), data);
   return join(u32(data.length), b, u32(crc(b)));
 }
@@ -38,14 +38,25 @@ function dimensions(b: Bytes) {
     h = read(b, 20);
   check(
     w && h && w <= 16384 && h <= 16384 && w * h <= MAX_PIXELS && w * h >= 3,
-    "Cover must be 3–16,777,216 pixels, up to 16,384 per side.",
+    "Cover must be 3–33,554,432 pixels, up to 16,384 per side.",
   );
   return { w, h };
 }
 // PNG private ancillary chunk. Keeping it immediately after IHDR lets the
 // picker identify a whole set without loading all of the compressed pixels.
 export const HEADER = 180;
-const PNG_START = 33;
+export const PNG_START = 33;
+export const EXT_BLOCK = 1024 ** 2;
+export function extensionData(b: Bytes, n: number) {
+  check(
+    b.length === n + 12 &&
+      read(b) === n &&
+      read(b, 4) === 0x73744744 &&
+      read(b, 8 + n) === crc(b.subarray(4, 8 + n)),
+    "Invalid PNG extension.",
+  );
+  return b.subarray(8, 8 + n);
+}
 const CHUNK_SIZE = HEADER + 12;
 export function withHeader(png: Bytes, header: Bytes) {
   check(header.length === HEADER);
@@ -80,7 +91,7 @@ export async function readPart(file: File) {
 }
 
 // Shrink oversized sources proportionally and give tiny icons enough pixels
-// for at least one byte. Larger upscaling requires an explicit user action.
+// for at least one byte. The encoder fits the output separately after compression.
 export function coverSize(width: number, height: number) {
   check(
     width > 0 && height > 0 && width * height <= 100_000_000,
@@ -89,18 +100,38 @@ export function coverSize(width: number, height: number) {
   const scale = Math.min(
     1,
     16384 / Math.max(width, height),
-    Math.sqrt(MAX_PIXELS / (width * height)),
+    Math.sqrt(4096 ** 2 / (width * height)),
   );
   const w = Math.max(1, Math.floor(width * scale)),
     h = Math.max(1, Math.floor(height * scale));
   return w * h < 3 ? { w: w * 2, h: h * 2 } : { w, h };
 }
-export function enlarge(cover: Cover, bytes: number): Cover | undefined {
-  const scale = Math.sqrt(Math.ceil((bytes * 8) / 3) / (cover.w * cover.h));
-  const w = Math.ceil(cover.w * scale),
-    h = Math.ceil(cover.h * scale);
-  if (scale <= 1 || w > 16384 || h > 16384 || w * h > MAX_PIXELS) return;
-  return { ...cover, w, h, resized: true };
+// Round up to fit the last partial byte. If either browser-safe bound
+// is reached the remaining ciphertext goes into the same PNG's extension.
+export function fitCover(cover: Cover, bytes: number): Cover {
+  const { w, h } = cover;
+  check(
+    Number.isInteger(w) &&
+      Number.isInteger(h) &&
+      w > 0 &&
+      h > 0 &&
+      Math.max(w, h) <= 16384 &&
+      w * h <= MAX_PIXELS,
+    "Invalid cover dimensions.",
+  );
+  if (w * h * 3 >= bytes * 8) return cover;
+  const scale = Math.sqrt(Math.ceil((bytes * 8) / 3) / (w * h));
+  let width = Math.ceil(w * scale),
+    height = Math.ceil(h * scale);
+  if (width * height > MAX_PIXELS || Math.max(width, height) > 16384) {
+    const maxScale = Math.min(
+      16384 / Math.max(w, h),
+      Math.sqrt(MAX_PIXELS / (w * h)),
+    );
+    width = Math.max(w, Math.floor(w * maxScale));
+    height = Math.max(h, Math.floor(h * maxScale));
+  }
+  return { ...cover, w: width, h: height, resized: true };
 }
 export async function inspectCover(file: File): Promise<Cover> {
   check(
@@ -169,38 +200,58 @@ export async function inspectCover(file: File): Promise<Cover> {
 }
 
 // Store color bytes exactly. Never rely on a canvas to read embedded bits.
-async function raster({ w, h, file }: Cover) {
-  if (file) {
-    const image = await createImageBitmap(file);
-    try {
-      const canvas = new OffscreenCanvas(w, h);
-      const ctx = canvas.getContext("2d");
-      check(ctx, "Image canvas unavailable.");
-      ctx.drawImage(image, 0, 0, w, h);
-      const pixels = ctx.getImageData(0, 0, w, h).data;
-      canvas.width = canvas.height = 0;
-      // Preserve transparency. The fourth channel never carries data.
-      const stride = w * 4 + 1,
-        b = new Uint8Array(stride * h);
-      for (let y = 0; y < h; y++)
-        b.set(pixels.subarray(y * w * 4, (y + 1) * w * 4), y * stride + 1);
-      return { b, channels: 4 };
-    } finally {
-      image.close();
-    }
-  } else {
-    const stride = w * 3 + 1,
-      b = new Uint8Array(stride * h);
-    for (let y = 0; y < h; y++)
-      for (let x = 0, i = y * stride + 1; x < w; x++, i += 3) {
-        const a = Math.floor(
-          16 * (y / h + 0.1 * Math.sin((6 * x) / w + (y / h) * 4)),
-        );
-        b[i] = 28 + a * 2;
-        b[i + 1] = 80 + a * 5;
-        b[i + 2] = 115 + a * 4;
+// Rasterize in horizontal strips so large covers never require a full
+// output canvas, a second full RGBA copy and a third filtered frame.
+async function raster(
+  { w, h, file }: Cover,
+  data: Bytes,
+  progress?: (n: number) => void,
+) {
+  const channels = file ? 4 : 3;
+  const stride = w * channels + 1;
+  const rows = Math.min(h, Math.max(1, Math.floor(1024 ** 2 / stride)));
+  const image = file ? await createImageBitmap(file) : null;
+  const canvas = image ? new OffscreenCanvas(w, rows) : null;
+  const ctx = canvas?.getContext("2d");
+  const blocks: Uint8Array[] = [];
+  const compressor = new Zlib({ level: 1 }, (block) => blocks.push(block));
+  let bit = 0;
+  try {
+    for (let y = 0; y < h; y += rows) {
+      const count = Math.min(rows, h - y);
+      const b = new Uint8Array(stride * count);
+      if (image) {
+        check(ctx, "Image canvas unavailable.");
+        ctx.clearRect(0, 0, w, rows);
+        ctx.drawImage(image, 0, -y, w, h);
+        const pixels = ctx.getImageData(0, 0, w, count).data;
+        for (let r = 0; r < count; r++)
+          b.set(pixels.subarray(r * w * 4, (r + 1) * w * 4), r * stride + 1);
+      } else {
+        for (let r = 0; r < count; r++) {
+          const v = (r + y) / h;
+          for (let x = 0, i = r * stride + 1; x < w; x++, i += 3) {
+            const a = Math.floor(
+              16 * (v + 0.1 * Math.sin((6 * x) / w + v * 4)),
+            );
+            b[i] = 28 + a * 2;
+            b[i + 1] = 80 + a * 5;
+            b[i + 2] = 115 + a * 4;
+          }
+        }
       }
-    return { b, channels: 3 };
+      for (let i = 0; i < w * count * 3 && bit < data.length * 8; i++, bit++) {
+        const j = channelOffset(i, w, channels);
+        b[j] = (b[j] & 254) | ((data[bit >> 3] >> (7 - (bit & 7))) & 1);
+      }
+      compressor.push(b, y + count === h);
+      progress?.((y + count) / h);
+    }
+    check(bit === data.length * 8);
+    return { compressed: join(...blocks), channels };
+  } finally {
+    image?.close();
+    if (canvas) canvas.width = canvas.height = 0;
   }
 }
 async function unpack(png: Bytes) {
@@ -253,13 +304,17 @@ function channelOffset(i: number, w: number, channels: number) {
 export interface Codec {
   id: number;
   capacity: (cover: Cover) => number;
-  embed: (cover: Cover, data: Bytes) => Promise<Bytes>;
+  embed: (
+    cover: Cover,
+    data: Bytes,
+    progress?: (fraction: number) => void,
+  ) => Promise<Bytes>;
   extract: (png: Bytes, n: number) => Promise<Bytes>;
 }
 export const rgbLsb: Codec = {
   id: 1,
   capacity: ({ w, h }) => Math.floor((w * h * 3) / 8),
-  async embed(cover, data) {
+  async embed(cover, data, progress) {
     const { w, h } = cover;
     check(
       w > 0 &&
@@ -268,18 +323,14 @@ export const rgbLsb: Codec = {
         data.length <= this.capacity(cover),
       "Insufficient cover capacity",
     );
-    const { b, channels } = await raster(cover);
-    for (let i = 0; i < data.length * 8; i++) {
-      const j = channelOffset(i, w, channels);
-      b[j] = (b[j] & 254) | ((data[i >> 3] >> (7 - (i & 7))) & 1);
-    }
+    const { compressed, channels } = await raster(cover, data, progress);
     return join(
       signature,
       chunk(
         "IHDR",
         join(u32(w), u32(h), Uint8Array.of(8, channels === 4 ? 6 : 2, 0, 0, 0)),
       ),
-      chunk("IDAT", new Uint8Array(zlibSync(b, { level: 1 }))),
+      chunk("IDAT", compressed),
       chunk("IEND", new Uint8Array()),
     );
   },

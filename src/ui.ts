@@ -111,7 +111,7 @@ export const pages = {
   encode: [
     "Encode",
     "FileLock2",
-    "Encrypt files and embed them in lossless PNG images.",
+    "Encrypt files or folders into a single PNG image.",
   ],
   decode: [
     "Decode",
@@ -197,7 +197,7 @@ export function dashboard(vaults: KeyVault[]) {
        e,
      ) => `<button class="action ${e ? "lime" : "blue"}" data-action="go:${e ? "encode" : "decode"}"><span class="circle">${icon("ArrowUpRight", 20)}</span>
  <strong>${e ? "Encode files" : "Decode files"}</strong>
- <span>${e ? "Create encrypted PNGs" : "Restore original files"}</span>${art(e)}</button>`,
+ <span>${e ? "Create one encrypted PNG" : "Restore original files"}</span>${art(e)}</button>`,
    )
    .join("")}</section>
  <section class="stats grid grid-cols-3 gap-4 my-5">${metrics.map(([i, l, n]) => `<div class="panel stat"><span class="tile">${icon(i, 21)}</span><div><p>${l}</p><b>${n}</b></div></div>`).join("")}</section>

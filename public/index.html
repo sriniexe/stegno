@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; worker-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <title>StegoVault</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <dialog id="modal" aria-labelledby="dialogTitle"></dialog>
+    <div role="status" id="toast" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

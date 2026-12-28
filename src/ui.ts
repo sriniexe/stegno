@@ -111,12 +111,12 @@ export const pages = {
   encode: [
     "Encode",
     "FileLock2",
-    "Encrypt files and embed them in lossless PNG containers.",
+    "Encrypt files and embed them in lossless PNG images.",
   ],
   decode: [
     "Decode",
     "FileKey2",
-    "Verify a container set and restore your files as a ZIP.",
+    "Verify your encoded images and restore your files as a ZIP.",
   ],
   vaults: [
     "Vault Manager",
@@ -184,7 +184,7 @@ export function dashboard(vaults: KeyVault[]) {
     ["Vault", "Local vaults", String(vaults.length)],
     [
       "Layers",
-      "Containers created",
+      "Images created",
       String(Number(localStorage.getItem("sv1:count"))),
     ],
     ["HardDrive", "Local storage", bytes(used())],
@@ -197,7 +197,7 @@ export function dashboard(vaults: KeyVault[]) {
        e,
      ) => `<button class="action ${e ? "lime" : "blue"}" data-action="go:${e ? "encode" : "decode"}"><span class="circle">${icon("ArrowUpRight", 20)}</span>
  <strong>${e ? "Encode files" : "Decode files"}</strong>
- <span>${e ? "Create encrypted containers" : "Restore original files"}</span>${art(e)}</button>`,
+ <span>${e ? "Create encrypted PNGs" : "Restore original files"}</span>${art(e)}</button>`,
    )
    .join("")}</section>
  <section class="stats grid grid-cols-3 gap-4 my-5">${metrics.map(([i, l, n]) => `<div class="panel stat"><span class="tile">${icon(i, 21)}</span><div><p>${l}</p><b>${n}</b></div></div>`).join("")}</section>

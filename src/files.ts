@@ -185,7 +185,10 @@ export function run(
               buffered <= 512 * 1024 ** 2,
               "Download buffer full. Use direct saving or smaller files.",
             );
-            const blob = new Blob([m.data]);
+            const blob = new Blob([m.data], {
+              type:
+                job.op === "encode" ? "image/png" : "application/octet-stream",
+            });
             if (job.op === "encode") outputs.push({ name: m.name, blob });
             else chunks.push(blob);
           }

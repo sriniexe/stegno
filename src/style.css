@@ -637,3 +637,34 @@ progress {
     transition: none !important;
   }
 }
+
+.pngPreview {
+  display: block;
+  width: 100%;
+  height: clamp(140px, 32vh, 350px);
+  object-fit: contain;
+  background: #f1f4ef;
+  border-radius: 12px;
+}
+#coverDrop {
+  border: 1px dashed #aec1b3;
+  padding: 16px;
+  border-radius: 12px;
+  background: #f7faf6;
+}
+#coverDrop.over {
+  background: #ecffd2;
+}
+#coverDrop span {
+  color: var(--muted);
+  font-size: 14px;
+}
+#coverDrop p,
+#estimate button {
+  margin-top: 10px;
+}
+@media (max-width: 767px) {
+  .event:has([data-action^="save:"]) {
+    flex-wrap: wrap;
+  }
+}

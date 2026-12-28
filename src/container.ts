@@ -10,7 +10,16 @@ import {
   type Session,
   type Bytes,
 } from "./keys.ts";
-import { rgbLsb as codec, u32, read, MAX_IMAGE, type Cover } from "./png.ts";
+import {
+  rgbLsb as codec,
+  u32,
+  read,
+  MAX_IMAGE,
+  HEADER,
+  withHeader,
+  readPart,
+  type Cover,
+} from "./png.ts";
 import {
   BLOCK,
   LIMIT,
@@ -24,7 +33,7 @@ import {
 } from "./archive.ts";
 const prefix = join(utf("STGV"), Uint8Array.of(1, codec.id, 1, 0));
 const info = utf("StegoVault v1 content key");
-const HEADER = 180;
+
 const MAX_PARTS = 512;
 const encryptedSize = (n: number) => n + 16 * Math.ceil(n / BLOCK);
 function generated(n: number): Cover {
@@ -152,8 +161,8 @@ export async function encode(
     const header = join(headers[i], wrap);
     const digest = sha256.create().update(header).update(png).digest();
     await save(
-      hex(set) + "-" + String(i + 1).padStart(3, "0") + ".stgv",
-      join(header, digest, png),
+      hex(set) + "-" + String(i + 1).padStart(3, "0") + ".png",
+      withHeader(png, join(header, digest)),
     );
     progress("Encoded", offset + n, layout.total);
   }
@@ -167,15 +176,15 @@ export async function inspect(files: File[]) {
   const parts = await Promise.all(
     files.map(async (file) => {
       check(
-        file.size > HEADER + 57 && file.size <= MAX_IMAGE + HEADER,
+        file.size > HEADER + 57 && file.size <= MAX_IMAGE + HEADER + 12,
         "Invalid part size",
       );
-      const h = new Uint8Array(await file.slice(0, HEADER).arrayBuffer());
+      const { h, png } = await readPart(file);
       check(
         prefix.every((v, i) => v === h[i]),
         "Unsupported container, codec or version.",
       );
-      return { file, h, index: read(h, 48), n: read(h, 64) };
+      return { png, h, index: read(h, 48), n: read(h, 64) };
     }),
   );
   parts.sort((a, b) => a.index - b.index);
@@ -216,13 +225,13 @@ export async function decode(
   );
   const key = await contentKey(new Uint8Array(raw));
   async function* extract() {
-    for (const { h, file, n, index } of parts) {
+    for (const { h, png: body, n, index } of parts) {
       progress(
         "Reading PNG " + (index + 1) + " of " + parts.length,
         read(h, 60),
         encryptedSize(size),
       );
-      const png = new Uint8Array(await file.slice(HEADER).arrayBuffer());
+      const png = new Uint8Array(await body.arrayBuffer());
       const digest = sha256
         .create()
         .update(h.subarray(0, 148))

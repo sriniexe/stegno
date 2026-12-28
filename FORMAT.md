@@ -2,7 +2,11 @@
 
 File extensions are hints only. Integers in the container and archive framing are unsigned big-endian. Byte ranges below include the start and exclude the end.
 
-## Part layout
+## PNG part layout
+
+Every new part is a standard PNG with its normal eight-byte signature. The private ancillary chunk `stGV` follows IHDR at byte 33. Its length is 180, followed by its four-byte type, the header below, and a four-byte PNG CRC over type and header. All payload ciphertext remains embedded in the color channels. Removing this chunk loses the key envelope. Save the original file without processing it through a photo editor or messaging compressor.
+
+Header offsets below are relative to the start of chunk data (file byte 41). For legacy `.stgv` parts the same header starts at file byte zero and the bare PNG follows it at byte 180. The reader recognizes both layouts from their bytes.
 
 | Bytes | Meaning |
 |---|---|
@@ -18,8 +22,7 @@ File extensions are hints only. Integers in the container and archive framing ar
 | 64–68 | Number of embedded ciphertext bytes |
 | 68–100 | RFC 9180 encapsulated key |
 | 100–148 | HPKE ciphertext for the 32-byte content key, including 16-byte tag |
-| 148–180 | SHA-256 of bytes 0–148 followed by the entire PNG |
-| 180–EOF | Lossless RGB8 PNG |
+| 148–180 | SHA-256 of header bytes 0–148 followed by the bare PNG, excluding the entire stGV chunk |
 
 Sort by index. Require one complete contiguous set, no gaps or duplicates and identical shared fields. Compute the binding value B as SHA-256 over bytes 0–68 of every part in index order, concatenated. The outer checksum detects damage. It does not authenticate cover aesthetics. A third party could replace unrelated pixels and recompute the checksum. Only successfully authenticated content may be restored.
 
@@ -31,7 +34,7 @@ Seal the archive in successive 262,144-byte plaintext records. Only the final re
 
 ## Codec 1
 
-Write one ciphertext bit in each successive R, G and B low bit, scanning left to right, top to bottom, high bit of each payload byte first. Capacity is floor(3 × width × height / 8). Exclude PNG filter bytes. The encoder flattens transparent pixels over white, discards source image metadata, and emits one noninterlaced 8-bit truecolor image with only IHDR, a single IDAT using filter 0 per row, and IEND. Decode the bytes directly without rendering. Validate chunk lengths, CRCs and exact inflated size. Editing, optimizing or recompressing even a visually identical image may break this profile.
+Write one ciphertext bit in each successive R, G and B low bit, scanning left to right, top to bottom, high bit of each payload byte first. Capacity is floor(3 × width × height / 8). Exclude PNG filter bytes and the alpha channel. The encoder renders one frame locally, preserves transparency, discards source image metadata and emits an 8-bit noninterlaced truecolor PNG. Generated covers use RGB and custom images use RGBA. After removing stGV, only IHDR, a single IDAT using filter 0 per row, and IEND remain. Decode the bytes directly without rendering. Validate chunk lengths, CRCs and exact inflated size. Editing, optimizing or recompressing even a visually identical image may break this profile.
 
 ## Archive stream
 

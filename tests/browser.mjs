@@ -97,7 +97,16 @@ try {
       });
       await click("convert");
       const container = await download('[data-action="save:0"]');
-      assert.equal(container.buffer.subarray(0, 4).toString(), "STGV");
+      assert.match(container.name, /\.png$/);
+      assert.equal(
+        container.buffer.subarray(0, 8).toString("hex"),
+        "89504e470d0a1a0a",
+      );
+      const size = await p.locator(".pngPreview").evaluate(async (img) => {
+        await img.decode();
+        return [img.naturalWidth, img.naturalHeight];
+      });
+      assert.deepEqual(size, [320, 240]);
       const storage = await p.evaluate(() => JSON.stringify(localStorage));
       assert.ok(
         !storage.includes("demo.bin") &&
@@ -202,6 +211,67 @@ try {
         await p.getByText("Not enough storage", { exact: false }).waitFor();
       }
 
+      // Each synthetic 32x20 cover holds 240 bytes. Force every format to
+      // carry ciphertext and check the entire set in reverse order.
+      const covers = Object.entries(
+        JSON.parse(
+          await readFile(new URL("./covers.json", import.meta.url), "utf8"),
+        ),
+      ).map(([name, b64]) => ({
+        name,
+        buffer: Buffer.from(b64, "base64"),
+        mimeType:
+          "image/" +
+          (name.endsWith("svg")
+            ? "svg+xml"
+            : name.endsWith("jpg")
+              ? "jpeg"
+              : name.split(".")[1]),
+      }));
+      await click("go:encode");
+      const payload = Buffer.alloc(240 * (covers.length - 1), 42);
+      await upload("files", {
+        name: "mixed.bin",
+        mimeType: "application/octet-stream",
+        buffer: payload,
+      });
+      await upload("images", covers);
+      await p.getByText("Output is always PNG.", { exact: false }).waitFor();
+      await click("convert");
+      await p.locator(".pngPreview").waitFor();
+      const rgba = await p.locator(".pngPreview").evaluate(async (img) => {
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        return [...ctx.getImageData(0, 0, 1, 1).data];
+      });
+      assert.ok(Math.abs(rgba[3] - 128) <= 1);
+      const all = [];
+      for (let i = 0; i < covers.length; i++) {
+        const file = await download('[data-action="save:' + i + '"]');
+        assert.match(file.name, /\.png$/);
+        all.push(file);
+      }
+      await click("go:decode");
+      await upload("files", all.reverse());
+      await p.getByText("Set complete", { exact: false }).waitFor();
+      await click("convert");
+      const restored = await download('[data-action="save:0"]');
+      assert.deepEqual(
+        Buffer.from(unzipSync(restored.buffer)["mixed.bin"]),
+        payload,
+      );
+      await click("go:encode");
+      await upload("files", {
+        name: "mixed.bin",
+        mimeType: "application/octet-stream",
+        buffer: payload,
+      });
+      await upload("images", covers[0]);
+      await click("enlarge");
+      await click("convert");
+      await p.locator(".pngPreview").waitFor();
       assert.deepEqual(errors, []);
       const allowed = [
         "/",

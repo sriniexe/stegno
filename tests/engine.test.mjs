@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import { unzipSync } from "fflate";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { createVault, unlock, parseBackup, join, hex } from "../src/keys.ts";
-import { rgbLsb } from "../src/png.ts";
+import {
+  readPart,
+  withHeader,
+  coverSize,
+  enlarge,
+  rgbLsb,
+} from "../src/png.ts";
 import { encode, decode, inspect } from "../src/container.ts";
 import { prepare, restore, Reader, archive } from "../src/archive.ts";
 const password = "a local test passphrase";
@@ -95,12 +101,16 @@ test("corrupt bytes, unknown version, modified ciphertext with recomputed outer 
   const {
     parts: [{ n }],
   } = await inspect(files);
-  const payload = await rgbLsb.extract(original.slice(180), n);
+  const { h: header, png: body } = await readPart(files[0]);
+  const payload = await rgbLsb.extract(
+    new Uint8Array(await body.arrayBuffer()),
+    n,
+  );
   payload[0] ^= 1;
   const png = await rgbLsb.embed({ w: 64, h: 64 }, payload);
-  const h = original.slice(0, 148);
+  const h = header.slice(0, 148);
   await assert.rejects(
-    open([new File([h, sha256(join(h, png)), png], "test")]),
+    open([new File([withHeader(png, join(h, sha256(join(h, png))))], "test")]),
     { name: "OperationError" },
   );
 });
@@ -153,4 +163,30 @@ test("large binary round trip across record and PNG boundaries", async () => {
     encodeMs: Math.round(middle - start),
     decodeAndVerifyMs: Math.round(performance.now() - middle),
   });
+});
+
+test("valid PNG framing, legacy recovery, ordinary PNG rejection", async () => {
+  const f = files[0],
+    data = new Uint8Array(await f.arrayBuffer());
+  assert.match(f.name, /\.png$/);
+  assert.equal(hex(data.slice(0, 8)), "89504e470d0a1a0a");
+  assert.equal(hex(data.slice(37, 41)), "73744756");
+  assert.equal(hex(data.slice(41, 45)), "53544756");
+  const { h, png } = await readPart(f);
+  const legacy = new File([h, png], "previous.stgv");
+  assert.deepEqual(await open([legacy]), await open(files));
+  await assert.rejects(
+    open([new File([png], "ordinary.png")]),
+    /recovery metadata/,
+  );
+  await assert.rejects(open([new File([data.slice(0, 200)], "short.png")]));
+});
+test("cover scaling and capacity checks", () => {
+  assert.deepEqual(coverSize(8192, 8192), { w: 4096, h: 4096 });
+  assert.deepEqual(coverSize(1, 1), { w: 2, h: 2 });
+  assert.throws(() => coverSize(70000, 70000));
+  const small = { w: 16, h: 16 };
+  const bigger = enlarge(small, 2000);
+  assert.ok(rgbLsb.capacity(bigger) >= 2000);
+  assert.equal(enlarge(small, 7 * 1024 ** 2), undefined);
 });
